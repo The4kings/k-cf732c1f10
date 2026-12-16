@@ -10,6 +10,7 @@
   const toastEl = document.getElementById("toast");
   const SEAT_COLORS = ["#ff7a59", "#2fc4b2", "#ffc145", "#8f7bff"];
   const REACTIONS = ["😂", "😱", "🤔", "😏", "👀", "🙏"];
+  const QUICK = ["Main chor nahi hoon! 😇", "Pakka tu hi chor hai 👀", "Jaldi karo yaar", "Mantri ji, shaant raho 😏", "Ek round aur!", "GG 🙌"];
 
   /* ---------------- small helpers ---------------- */
   const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -123,7 +124,7 @@
   let screen = "home";
   let rejectReason = null;
   let joinTimer = null;
-  const ui = { openFor: null, justOpened: null, pick: null, sheet: null, lastV: 0, lastPhase: null, lastSeats: 0, roundShown: null, finalShown: false, status: "online", confirmLeave: false };
+  const ui = { shuffleFor: null, resultAt: 0, chatOpen: false, unread: 0, homeTab: "join", openFor: null, justOpened: null, pick: null, sheet: null, lastV: 0, lastPhase: null, lastSeats: 0, roundShown: null, finalShown: false, status: "online", confirmLeave: false };
   let client = null;
   function sb() {
     if (!client) client = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -142,18 +143,20 @@
   function inviteLink(code) { return location.origin + location.pathname + "?room=" + code; }
 
   /* ---------------- joining ---------------- */
-  function enterRoom(code, name, create) {
+  function enterRoom(code, name, create, avatarPick) {
     code = L.cleanCode(code); name = L.cleanName(name);
+    const avatarSel = L.cleanAvatar(avatarPick || get("crs:avatar", null)) || L.AVATARS[0];
     if (!name) { toast("Type your name first"); return; }
     if (code.length !== 4) { toast("Room codes have 4 letters"); return; }
-    put("crs:name", name);
+    put("crs:name", name); put("crs:avatar", avatarSel);
     put("crs:last", { code, name, at: Date.now() });
     rejectReason = null;
     if (room) room.close(false);
-    ui.openFor = null; ui.pick = null; ui.sheet = null; ui.lastV = 0; ui.lastPhase = null; ui.lastSeats = 0; ui.roundShown = null; ui.finalShown = false;
+    ui.openFor = null; ui.shuffleFor = null; ui.chatOpen = false; ui.unread = 0; ui.pick = null; ui.sheet = null; ui.lastV = 0; ui.lastPhase = null; ui.lastSeats = 0; ui.roundShown = null; ui.finalShown = false;
     ac();   // unlock sound on this tap
     room = new window.CRSRoom({
-      client: sb(), code, name, create,
+      client: sb(), code, name, create, avatar: avatarSel,
+      onChat: (msg, bulk) => onChatMsg(msg, bulk),
       onState: () => { clearTimeout(joinTimer); if (screen !== "game") { screen = "game"; } onNewState(); },
       onRole: () => render(),
       onReact: r => { floatEmoji(r.emoji, r.mine ? "" : r.name, r.mine ? null : r.seat); if (!r.mine) play("tap"); },
@@ -173,6 +176,7 @@
 
   function leaveRoom() {
     if (room) room.close(true);
+    ui.chatOpen = false; ui.unread = 0; renderChat();
     room = null; screen = "home"; ui.sheet = null;
     put("crs:last", null);
     setRoomInUrl(null);
@@ -190,9 +194,10 @@
     if (st.phase === "lobby" && st.seats.length > ui.lastSeats && ui.lastSeats) play("join");
     if (prevPhase !== st.phase) {
       ui.pick = null;
-      if (st.phase === "peek") { ui.openFor = null; }
+      if (st.phase === "peek") { ui.openFor = null; startShuffle(st.dealId); }
       if (st.phase === "sipahi" && prevPhase === "raja") { play("gong"); buzz(30); }
       if (st.phase === "guess" && prevPhase === "sipahi") { play("gong"); buzz(30); }
+      if (st.phase === "result") ui.resultAt = Date.now();
       if (st.phase === "result" && ui.roundShown !== st.round) {
         ui.roundShown = st.round;
         const h = st.history[st.history.length - 1];
@@ -202,13 +207,34 @@
       if (st.phase === "final" && !ui.finalShown) { ui.finalShown = true; play("win"); confetti(110); }
       if (st.phase !== "final") ui.finalShown = false;
     }
+    if (st.phase === "peek" && st.dealId !== ui.lastDeal && prevPhase === "peek") startShuffle(st.dealId);   // re-dealt mid-round
+    ui.lastDeal = st.dealId;
     ui.lastV = st.v; ui.lastPhase = st.phase; ui.lastSeats = st.seats.length;
     render();
   }
 
+  function startShuffle(dealId) {
+    if (ui.shuffleFor === dealId) return;
+    ui.shuffleFor = dealId; ui.shuffling = true;
+    play("open");
+    clearTimeout(startShuffle.t);
+    startShuffle.t = setTimeout(() => { ui.shuffling = false; if (screen === "game") render(); }, 1500);
+  }
+
+  /* countdown to the next round, ticking without a full redraw */
+  setInterval(() => {
+    const el = document.getElementById("countdown");
+    if (!el || !room || !room.state || room.state.phase !== "result") return;
+    const left = Math.max(0, Math.ceil((window.CRSRoom.AUTO_NEXT_MS - (Date.now() - ui.resultAt)) / 1000));
+    el.textContent = left;
+    const bar = document.getElementById("cdbar");
+    if (bar) bar.style.transform = `scaleX(${Math.max(0, 1 - (Date.now() - ui.resultAt) / window.CRSRoom.AUTO_NEXT_MS)})`;
+  }, 200);
+
   /* ---------------- rendering ---------------- */
   function render() {
     document.body.dataset.screen = screen;
+    renderChat();
     if (screen === "home") return renderHome();
     if (screen === "joining") return renderJoining();
     if (screen === "reject") return renderReject();
@@ -224,38 +250,93 @@
 
   function renderHome() {
     const name = get("crs:name", "");
-    const code = L.cleanCode(params().get("room") || "");
+    const urlCode = L.cleanCode(params().get("room") || "");
     const last = get("crs:last", null);
     const recent = last && Date.now() - last.at < 6 * 3600 * 1000 && last.code;
+    let pick = L.cleanAvatar(get("crs:avatar", null)) || L.AVATARS[(Math.random() * L.AVATARS.length) | 0];
+    if (urlCode) ui.homeTab = "join";
+    const tab = ui.homeTab;
     app.innerHTML = `
       <section class="home">
-        ${logo()}
-        <p class="tagline">Four friends, four phones, one secret each.</p>
-        ${recent ? `<button class="rejoin" id="rejoin">${ART.exit}<span>Back to room <b>${esc(last.code)}</b> as ${esc(last.name)}</span></button>` : ""}
-        <div class="card form">
-          <label class="field"><span>Your name</span>
-            <input id="name" maxlength="14" autocomplete="nickname" autocapitalize="words" enterkeyhint="done" placeholder="e.g. Anu" value="${esc(name)}"></label>
-          <div class="join-row ${code ? "focus" : ""}">
-            <label class="field code-field"><span>Room code</span>
-              <input id="code" maxlength="4" autocapitalize="characters" autocomplete="off" spellcheck="false" inputmode="text" placeholder="ABCD" value="${esc(code)}"></label>
-            <button class="btn gold" id="join">Join</button>
-          </div>
-          <div class="or"><span>or</span></div>
-          <button class="btn ghost wide" id="create">Start a new room</button>
+        <div class="hero">
+          <div class="fan" aria-hidden="true">${L.ROLES.map((r, i) => `<span class="fan-chit f${i}" style="--rc:${L.ROLE_INFO[r].color}">${roleArt(r)}<b>${L.ROLE_INFO[r].hi}</b></span>`).join("")}</div>
+          <h1 class="title"><span class="hi">चोर राजा सिपाही</span><span class="en">Chor · Raja · Sipahi</span></h1>
+          <p class="tagline">Chaar dost, chaar chit, ek chor.</p>
         </div>
-        <details class="rules card">
-          <summary>How to play</summary>
-          ${rulesHtml()}
-        </details>
-        <p class="foot">Made for your evenings at home. No sign-up, your name only lives in this room.</p>
+        ${recent ? `<button class="rejoin" id="rejoin"><span class="dot"></span><span>Jump back into room <b>${esc(last.code)}</b> as ${esc(last.name)}</span><span class="go">›</span></button>` : ""}
+        <div class="card gate">
+          <div class="who">
+            <span class="avatar-pick" id="avatarNow" style="--c:${SEAT_COLORS[L.AVATARS.indexOf(pick) % 4]}">${pick}</span>
+            <label class="field grow"><span>Tumhara naam · Your name</span>
+              <input id="name" maxlength="14" autocomplete="nickname" autocapitalize="words" enterkeyhint="next" placeholder="e.g. Anu" value="${esc(name)}"></label>
+          </div>
+          <div class="avatars" role="radiogroup" aria-label="Pick your avatar">${L.AVATARS.map(a => `<button role="radio" aria-checked="${a === pick}" class="av ${a === pick ? "on" : ""}" data-av="${a}">${a}</button>`).join("")}</div>
+          <div class="seg" role="tablist">
+            <button role="tab" class="${tab === "join" ? "on" : ""}" data-tab="join" aria-selected="${tab === "join"}">Join a room</button>
+            <button role="tab" class="${tab === "new" ? "on" : ""}" data-tab="new" aria-selected="${tab === "new"}">New room</button>
+            <i class="seg-thumb ${tab}"></i>
+          </div>
+          ${tab === "join" ? `
+            <p class="hint-line">Type the 4-letter code your friend shared</p>
+            <div class="code-boxes" id="codeBoxes">${[0, 1, 2, 3].map(i => `<input class="cb" data-i="${i}" maxlength="1" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Code letter ${i + 1}" value="${esc(urlCode[i] || "")}">`).join("")}</div>
+            <button class="btn gold wide big" id="join">Join the darbar</button>`
+          : `
+            <p class="hint-line">You'll get a code to share on WhatsApp. You'll be the host.</p>
+            <button class="btn gold wide big" id="create">Create a room</button>`}
+        </div>
+        <button class="link-btn" id="howto">How to play</button>
+        <p class="foot">No sign-up. Your name only lives in the room.</p>
       </section>`;
     const $ = id => document.getElementById(id);
-    const codeIn = $("code");
-    codeIn.addEventListener("input", () => { const c = L.cleanCode(codeIn.value); if (codeIn.value !== c) codeIn.value = c; });
-    $("join").onclick = () => enterRoom(codeIn.value, $("name").value, false);
-    codeIn.addEventListener("keydown", e => { if (e.key === "Enter") $("join").click(); });
-    $("create").onclick = () => enterRoom(L.makeCode(), $("name").value, true);
+    app.querySelectorAll("[data-av]").forEach(b => b.onclick = () => {
+      pick = b.dataset.av; put("crs:avatar", pick); play("tap"); buzz(10);
+      app.querySelectorAll("[data-av]").forEach(x => { const on = x.dataset.av === pick; x.classList.toggle("on", on); x.setAttribute("aria-checked", on); });
+      const now = $("avatarNow"); now.textContent = pick; now.style.setProperty("--c", SEAT_COLORS[L.AVATARS.indexOf(pick) % 4]);
+      now.classList.remove("boing"); void now.offsetWidth; now.classList.add("boing");
+    });
+    app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { if (ui.homeTab === b.dataset.tab) return; put("crs:name", L.cleanName($("name").value)); ui.homeTab = b.dataset.tab; render(); });
+    $("name").addEventListener("input", () => put("crs:name", L.cleanName($("name").value)));
+    const boxes = [...app.querySelectorAll(".cb")];
+    const code = () => boxes.map(b => b.value).join("");
+    const fill = (str, from) => { const c = L.cleanCode(str).split(""); let i = from; c.forEach(ch => { if (i < 4) boxes[i++].value = ch; }); (boxes[Math.min(i, 3)]).focus(); };
+    boxes.forEach((b, i) => {
+      b.addEventListener("input", () => {
+        const v = L.cleanCode(b.value);
+        if (v.length > 1) { fill(v, i); return; }
+        b.value = v;
+        if (v && i < 3) boxes[i + 1].focus();
+        if (code().length === 4) b.blur();
+      });
+      b.addEventListener("keydown", e => {
+        if (e.key === "Backspace" && !b.value && i > 0) { boxes[i - 1].value = ""; boxes[i - 1].focus(); e.preventDefault(); }
+        if (e.key === "Enter" && $("join")) $("join").click();
+      });
+      b.addEventListener("paste", e => { const t = (e.clipboardData || window.clipboardData).getData("text"); if (t) { e.preventDefault(); fill(t, 0); } });
+      b.addEventListener("focus", () => b.select());
+    });
+    if ($("join")) $("join").onclick = () => {
+      if (!L.cleanName($("name").value)) { shake($("name")); return toast("Pehle apna naam likho · Type your name"); }
+      if (code().length !== 4) { shake($("codeBoxes")); return toast("The room code has 4 letters"); }
+      enterRoom(code(), $("name").value, false, pick);
+    };
+    if ($("create")) $("create").onclick = () => {
+      if (!L.cleanName($("name").value)) { shake($("name")); return toast("Pehle apna naam likho · Type your name"); }
+      enterRoom(L.makeCode(), $("name").value, true, pick);
+    };
     if ($("rejoin")) $("rejoin").onclick = () => enterRoom(last.code, last.name, false);
+    $("howto").onclick = () => showRules();
+  }
+
+  function shake(el) { if (!el) return; el.classList.remove("shake"); void el.offsetWidth; el.classList.add("shake"); buzz(20); }
+
+  function showRules() {
+    const w = document.createElement("div");
+    w.className = "sheet-wrap"; w.id = "ruleswrap";
+    w.innerHTML = `<div class="sheet"><div class="sheet-head"><h2>How to play</h2><button class="icon" id="close-rules" aria-label="Close">${ART.x}</button></div>${rulesHtml()}</div>`;
+    document.body.appendChild(w);
+    const close = () => w.remove();
+    w.addEventListener("click", e => { if (e.target === w) close(); });
+    w.querySelector("#close-rules").onclick = close;
   }
 
   function rulesHtml() {
@@ -333,8 +414,8 @@
 
   function avatar(st, i, extra) {
     const p = st.seats[i];
-    const initial = p ? esc(Array.from(p.name)[0].toUpperCase()) : "?";
-    return `<span class="avatar ${extra || ""}" style="--c:${SEAT_COLORS[i]}">${initial}</span>`;
+    const face = p ? (L.cleanAvatar(p.avatar) || esc(Array.from(p.name)[0].toUpperCase())) : "?";
+    return `<span class="avatar ${p && L.cleanAvatar(p.avatar) ? "emoji" : ""} ${extra || ""}" style="--c:${SEAT_COLORS[i]}">${face}</span>`;
   }
 
   function lobbyHtml(st, me, isHost, host) {
@@ -443,6 +524,9 @@
       const r = last.roles[me];
       return `<div class="chit open settled"><div class="chit-in"><div class="face back" style="--rc:${L.ROLE_INFO[r].color}">${roleArt(r)}<span class="r-hi">${L.ROLE_INFO[r].hi}</span><span class="r-en">${L.ROLE_INFO[r].en}</span><span class="r-pts">+${num(last.pts[me])} this round</span></div></div></div>`;
     }
+    if (st.phase === "peek" && ui.shuffling && ui.shuffleFor === st.dealId) {
+      return `<div class="shuffle" aria-label="Shuffling the chits">${[0, 1, 2, 3].map(i => `<span class="sh s${i}"><span class="fold"></span>${ART.seal}</span>`).join("")}<p>Chits shuffle ho rahi hain…</p></div>`;
+    }
     if (!myRole) return `<div class="chit waiting"><div class="chit-in"><div class="face front"><span class="fold"></span><span class="spinner small"><i></i><i></i><i></i></span><span class="hint">Your chit is on its way…</span></div></div></div>`;
     const open = ui.openFor === st.dealId;
     const info = L.ROLE_INFO[myRole];
@@ -459,8 +543,10 @@
     if (st.phase === "sipahi" && myRole === "sipahi") return `<button class="btn blue wide big pulse" id="announce">${ART.sipahi} मैं सिपाही हूँ · I'm the Sipahi</button>`;
     if (st.phase === "result") {
       const lastRound = st.round >= st.rounds;
-      return isHost ? `<button class="btn gold wide big" id="next">${lastRound ? "See who won" : "Deal next round"}</button>`
-        : `<p class="wait-note">${hostName} deals the ${lastRound ? "final scores" : "next round"}</p>`;
+      const left = Math.max(0, Math.ceil((window.CRSRoom.AUTO_NEXT_MS - (Date.now() - ui.resultAt)) / 1000));
+      return `<div class="auto-next"><div class="cd-track"><i id="cdbar"></i></div>
+        <p>${lastRound ? "Final scores" : `Round ${st.round + 1} shuffles`} in <b id="countdown">${left}</b>s</p>
+        ${isHost ? `<button class="btn ghost" id="next">${lastRound ? "Show now" : "Deal now"}</button>` : ""}</div>`;
     }
     return "";
   }
@@ -554,6 +640,75 @@
     });
   }
 
+  /* ---------------- chat (lives outside #app so typing survives redraws) ---------------- */
+  const chatFab = document.createElement("button");
+  chatFab.id = "chatfab"; chatFab.setAttribute("aria-label", "Open chat");
+  chatFab.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z" fill="currentColor"/><circle cx="9" cy="10.5" r="1.3" fill="#160c2b"/><circle cx="12.5" cy="10.5" r="1.3" fill="#160c2b"/><circle cx="16" cy="10.5" r="1.3" fill="#160c2b"/></svg><span class="badge" id="chatbadge"></span>`;
+  const chatPanel = document.createElement("div");
+  chatPanel.id = "chatpanel"; chatPanel.setAttribute("role", "dialog"); chatPanel.setAttribute("aria-label", "Room chat");
+  chatPanel.innerHTML = `<div class="chat-sheet">
+      <div class="chat-head"><h2>Darbar chat</h2><button class="icon" id="chatclose" aria-label="Close chat">${ART.x}</button></div>
+      <div class="chat-list" id="chatlist"></div>
+      <div class="quick" id="quick">${QUICK.map(q => `<button data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div>
+      <form class="chat-form" id="chatform" autocomplete="off">
+        <input id="chatin" maxlength="160" placeholder="Kuch bolo…" enterkeyhint="send" autocomplete="off">
+        <button class="send" aria-label="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 21 3l-8 18-2-7z" fill="currentColor"/></svg></button>
+      </form></div>`;
+  document.body.appendChild(chatFab); document.body.appendChild(chatPanel);
+  const chatList = chatPanel.querySelector("#chatlist"), chatIn = chatPanel.querySelector("#chatin");
+  let lastSay = 0;
+  function sendChat(text) {
+    if (!room) return;
+    const now = Date.now(); if (now - lastSay < 600) return; lastSay = now;
+    if (room.say(text)) { play("tap"); drawChat(true); }
+  }
+  chatFab.onclick = () => { ui.chatOpen = true; ui.unread = 0; renderChat(); drawChat(true); setTimeout(() => chatIn.focus(), 250); };
+  chatPanel.querySelector("#chatclose").onclick = () => { ui.chatOpen = false; chatIn.blur(); renderChat(); };
+  chatPanel.addEventListener("click", e => { if (e.target === chatPanel) { ui.chatOpen = false; chatIn.blur(); renderChat(); } });
+  chatPanel.querySelector("#chatform").onsubmit = e => { e.preventDefault(); const t = chatIn.value; if (t.trim()) { sendChat(t); chatIn.value = ""; } };
+  chatPanel.querySelectorAll("[data-q]").forEach(b => b.onclick = () => sendChat(b.dataset.q));
+  function timeOf(at) { const d = new Date(at); return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
+  function drawChat(scroll) {
+    if (!room) { chatList.innerHTML = ""; return; }
+    const msgs = room.chat;
+    chatList.innerHTML = msgs.length ? msgs.map(m => {
+      const mine = m.sid === room.id, seat = L.seatOf(room.state, m.sid);
+      const p = seat >= 0 ? room.state.seats[seat] : null;
+      const face = p ? (L.cleanAvatar(p.avatar) || esc(Array.from(p.name)[0].toUpperCase())) : "?";
+      return `<div class="msg-row ${mine ? "mine" : ""}">${mine ? "" : `<span class="avatar tiny ${p && p.avatar ? "emoji" : ""}" style="--c:${SEAT_COLORS[seat >= 0 ? seat : 0]}">${face}</span>`}
+        <div class="bubble">${mine ? "" : `<b>${esc(p ? p.name : m.name)}</b>`}<span>${esc(m.text)}</span><time>${timeOf(m.at)}</time></div></div>`;
+    }).join("") : `<p class="chat-empty">Abhi tak koi baat nahi. Say hi, or tease the Chor 😏</p>`;
+    if (scroll) chatList.scrollTop = chatList.scrollHeight;
+  }
+  function renderChat() {
+    const inGame = screen === "game" && room && room.state;
+    chatFab.hidden = !inGame || ui.chatOpen;
+    chatPanel.classList.toggle("open", !!(inGame && ui.chatOpen));
+    const badge = document.getElementById("chatbadge");
+    badge.textContent = ui.unread > 9 ? "9+" : ui.unread || "";
+    badge.classList.toggle("show", ui.unread > 0);
+  }
+  function speechBubble(msg) {
+    const el = document.querySelector(`[data-seat="${msg.seat}"]`) || document.querySelector(`.lobby-seats li:nth-child(${msg.seat + 1})`);
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const b = document.createElement("div");
+    b.className = "speech";
+    b.style.left = Math.min(Math.max(r.left + r.width / 2, 90), window.innerWidth - 90) + "px";
+    b.style.top = r.top + 6 + "px";
+    b.textContent = msg.text.length > 60 ? msg.text.slice(0, 57) + "…" : msg.text;
+    fx.appendChild(b);
+    setTimeout(() => b.remove(), 4200);
+  }
+  function onChatMsg(msg, bulk) {
+    if (ui.chatOpen) { drawChat(true); return; }
+    if (bulk) { drawChat(false); return; }
+    ui.unread += 1; renderChat(); drawChat(false);
+    play("join"); buzz(10);
+    speechBubble(msg);
+    chatFab.classList.remove("wobble"); void chatFab.offsetWidth; chatFab.classList.add("wobble");
+  }
+
   async function share() {
     if (!room) return;
     const code = room.code, url = inviteLink(code);
@@ -576,5 +731,5 @@
   if (last && urlCode && last.code === urlCode && Date.now() - last.at < 6 * 3600 * 1000) enterRoom(last.code, last.name, false);
   else render();
 
-  window.__crs = { get room() { return room; }, render, enterRoom, leaveRoom, get screen() { return screen; }, ui };
+  window.__crs = { get room() { return room; }, render, enterRoom, leaveRoom, get screen() { return screen; }, ui, drawChat };
 })();

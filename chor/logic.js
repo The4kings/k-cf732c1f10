@@ -14,6 +14,8 @@
   const ROUND_CHOICES = [5, 10, 15];
   const PLAYING = ["peek", "raja", "sipahi", "guess"];
   const CODE_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const AVATARS = ["🦁", "🐯", "🦚", "🐘", "🐒", "🦊", "🐼", "🦉", "🐸", "🐻", "🐵", "🦄"];
+  const cleanAvatar = a => AVATARS.includes(a) ? a : null;
 
   function rand(n) {
     const a = new Uint32Array(1);
@@ -48,7 +50,7 @@
     return {
       v: 1, code, hostId: host.id,
       phase: "lobby", rounds: 5, round: 0,
-      seats: [{ id: host.id, name: host.name }],
+      seats: [{ id: host.id, name: host.name, avatar: cleanAvatar(host.avatar) }],
       totals: [0, 0, 0, 0], history: [],
       dealId: null, opened: [false, false, false, false],
       rajaSeat: null, sipahiSeat: null, guess: null, notice: null
@@ -97,16 +99,22 @@
       case "join": {
         const name = cleanName(act.name);
         if (!name) return fail("noname");
-        if (seat >= 0) { if (s.seats[seat].name === name) return fail("same"); s.seats[seat].name = name; break; }
+        const avatar = cleanAvatar(act.avatar);
+        if (seat >= 0) {
+          if (s.seats[seat].name === name && (s.seats[seat].avatar || null) === avatar) return fail("same");
+          if (s.seats.some((p, i) => i !== seat && sameName(p.name, name))) return fail("nametaken");
+          s.seats[seat].name = name; s.seats[seat].avatar = avatar; break;
+        }
         const byName = s.seats.findIndex(p => sameName(p.name, name));
         if (byName >= 0) {
           if (act.online && act.online.includes(s.seats[byName].id)) return fail("nametaken");
           s.seats[byName].id = fromId;               // came back on a new device or tab
+          s.seats[byName].avatar = avatar || s.seats[byName].avatar || null;
           break;
         }
         if (s.phase !== "lobby") return fail("started");
         if (s.seats.length >= SEATS) return fail("full");
-        s.seats.push({ id: fromId, name });
+        s.seats.push({ id: fromId, name, avatar });
         break;
       }
       case "leave": {
@@ -197,7 +205,7 @@
       .sort((a, b) => b.total - a.total);
   }
 
-  const api = { ROLES, POINTS, ROLE_INFO, SEATS, ROUND_CHOICES, PLAYING, newState, apply, redeal, seatOf,
+  const api = { AVATARS, cleanAvatar, ROLES, POINTS, ROLE_INFO, SEATS, ROUND_CHOICES, PLAYING, newState, apply, redeal, seatOf,
     scoreRound, shuffle, randomId, makeCode, cleanCode, cleanName, sameName, ranking };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.CRS = api;

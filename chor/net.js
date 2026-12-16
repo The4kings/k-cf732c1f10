@@ -7,6 +7,8 @@
   const subtle = (root.crypto || globalThis.crypto).subtle;
   const HOST_GRACE_MS = 9000;     // how long the host may vanish before someone else takes over
   const SYNC_WAIT_MS = 900;
+  const AUTO_NEXT_MS = 8000;      // pause on the result before the next round deals itself
+  const CHAT_KEEP = 60;
 
   const b64 = buf => { let s = ""; const a = new Uint8Array(buf); for (let i = 0; i < a.length; i++) s += String.fromCharCode(a[i]); return btoa(s); };
   const unb64 = str => Uint8Array.from(atob(str), c => c.charCodeAt(0));
@@ -26,6 +28,8 @@
       this.client = opts.client;
       this.code = opts.code;
       this.name = L.cleanName(opts.name);
+      this.avatar = L.cleanAvatar(opts.avatar);
+      this.chat = (store("crs:chat:" + opts.code) || []).slice(-CHAT_KEEP);
       this.cb = opts;                     // onState, onRole, onReact, onStatus, onReject, onNotice
       const saved = store("crs:me:" + this.code) || {};
       this.id = saved.id || L.randomId(12);
@@ -35,7 +39,7 @@
       this.pubs = {}; this.online = new Map(); this.hostGoneAt = null;
       this.syncing = false; this.copies = []; this.pending = []; this.lastHello = 0; this.closed = false; this.created = !!opts.create;
       if (opts.create) {
-        this.state = L.newState(this.code, { id: this.id, name: this.name });
+        this.state = L.newState(this.code, { id: this.id, name: this.name, avatar: this.avatar });
       } else {
         const keep = store("crs:state:" + this.code);
         if (keep && keep.state && L.seatOf(keep.state, this.id) >= 0) {
@@ -80,9 +84,9 @@
     close(leave) {
       if (leave && this.state && this.state.phase === "lobby") this.act({ a: "leave" });
       this.closed = true;
-      clearInterval(this.timer);
+      clearInterval(this.timer); clearTimeout(this.autoT);
       try { this.client.removeChannel(this.ch); } catch (e) { /* already gone */ }
-      if (leave) { try { root.localStorage.removeItem("crs:state:" + this.code); } catch (e) { /* */ } }
+      if (leave) { try { root.localStorage.removeItem("crs:state:" + this.code); root.localStorage.removeItem("crs:chat:" + this.code); } catch (e) { /* */ } }
     }
 
     /* ---------- sending ---------- */
@@ -95,11 +99,30 @@
       const now = Date.now();
       if (!force && now - this.lastHello < 3000) return;
       this.lastHello = now;
-      this._send({ t: "hello", name: this.name, since: this.since, pub: this.pub });
+      this._send({ t: "hello", name: this.name, avatar: this.avatar, since: this.since, pub: this.pub });
     }
     act(action) {
       if (this.isHost) this._apply(action, this.id);
       else this._send({ t: "act", act: action });
+    }
+    say(text) {
+      text = String(text || "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 160);
+      if (!text || this.seat < 0) return false;
+      const msg = { id: L.randomId(10), sid: this.id, text, at: Date.now() };
+      this._send({ t: "chat", msg });
+      this._addChat(msg);
+      return true;
+    }
+    _addChat(msg) {
+      if (!msg || typeof msg.text !== "string" || typeof msg.id !== "string" || this.chat.some(m => m.id === msg.id)) return false;
+      const seat = L.seatOf(this.state, msg.sid);
+      const clean = { id: msg.id.slice(0, 16), sid: String(msg.sid || ""), text: msg.text.slice(0, 160), at: Number(msg.at) || Date.now(),
+        name: seat >= 0 ? this.state.seats[seat].name : (msg.name ? L.cleanName(msg.name) : "?"), seat };
+      this.chat.push(clean);
+      this.chat.sort((a, b) => a.at - b.at);
+      if (this.chat.length > CHAT_KEEP) this.chat = this.chat.slice(-CHAT_KEEP);
+      store("crs:chat:" + this.code, this.chat);
+      return clean;
     }
     react(emoji) {
       this._send({ t: "react", emoji });
@@ -124,6 +147,21 @@
       this._save();
       this._send({ t: "state", state: this.state });
       this._emit();
+      this._autoNext();
+    }
+    /* After a result the host deals the next round by itself. */
+    _autoNext() {
+      const st = this.state;
+      if (!this.isHost || !st || st.phase !== "result") { clearTimeout(this.autoT); this.autoKey = null; return; }
+      const key = st.code + ":" + st.round + ":" + st.history.length;
+      if (this.autoKey === key) return;
+      clearTimeout(this.autoT);
+      this.autoKey = key;
+      this.autoT = setTimeout(() => {
+        const s2 = this.state;
+        if (this.closed || !this.isHost || s2.phase !== "result" || s2.code + ":" + s2.round + ":" + s2.history.length !== key) return;
+        this._apply({ a: "next" }, this.id);
+      }, AUTO_NEXT_MS);
     }
     _dealAll() { this.state.seats.forEach(p => this._dealTo(p.id)); }
     async _dealTo(id) {
@@ -150,10 +188,11 @@
           if (this.syncing) { this.pending.push(m); break; }
           if (this.isHost) {
             const seat = L.seatOf(this.state, from);
-            if (seat < 0 || this.state.seats[seat].name !== L.cleanName(m.name)) {
-              if (!this._apply({ a: "join", name: m.name }, from)) this._send({ t: "state", state: this.state });
+            if (seat < 0 || this.state.seats[seat].name !== L.cleanName(m.name) || (this.state.seats[seat].avatar || null) !== L.cleanAvatar(m.avatar)) {
+              if (!this._apply({ a: "join", name: m.name, avatar: m.avatar }, from)) this._send({ t: "state", state: this.state });
             } else this._send({ t: "state", state: this.state });
             this._dealTo(from);
+            if (L.seatOf(this.state, from) >= 0 && this.chat.length) this._send({ t: "chatlog", to: from, items: this.chat.slice(-30) });
           }
           break;
         case "state":
@@ -180,6 +219,19 @@
             this.cb.onReact({ emoji: m.emoji, name: seat >= 0 ? this.state.seats[seat].name : "", seat });
           }
           break;
+        case "chat": {
+          if (!m.msg || m.msg.sid !== from || L.seatOf(this.state, from) < 0) break;
+          const added = this._addChat(m.msg);
+          if (added && this.cb.onChat) this.cb.onChat(added, false);
+          break;
+        }
+        case "chatlog": {
+          if (m.to !== this.id || !Array.isArray(m.items)) break;
+          let any = false;
+          m.items.slice(-30).forEach(x => { if (this._addChat(x)) any = true; });
+          if (any && this.cb.onChat) this.cb.onChat(null, true);
+          break;
+        }
         case "need":
           if (this.state) this._send({ t: "state", state: this.state });
           this._hello(true);
@@ -201,6 +253,7 @@
       else if (st.hostId !== this.id) this.deal = null;
       this._ownRole();
       this._save();
+      this._autoNext();
       if (st.kicked === this.id) { this.closed = true; clearInterval(this.timer); if (this.cb.onReject) this.cb.onReject("kicked"); return; }
       if (this.seat < 0) { this._hello(); return; }   // not seated yet: the host answers our hello
       if (st.dealId && (!this.role || this.role.dealId !== st.dealId) && L.PLAYING.includes(st.phase)) this._hello();
@@ -253,6 +306,7 @@
       const hostOnline = this.online.has(st.hostId);
       if (this.isHost) {
         this._send({ t: "state", state: st });      // heartbeat, so late or reconnected phones catch up
+        this._autoNext();
         return;
       }
       if (hostOnline) { this.hostGoneAt = null; return; }
@@ -287,5 +341,6 @@
     _emit() { if (this.cb.onState && this.state && this.seat >= 0) this.cb.onState(this.state, this); }
   }
 
+  Room.AUTO_NEXT_MS = AUTO_NEXT_MS;
   root.CRSRoom = Room;
 })(typeof window !== "undefined" ? window : globalThis);

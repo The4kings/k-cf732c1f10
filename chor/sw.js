@@ -1,6 +1,6 @@
 /* Chor Raja Sipahi: keeps the game files fresh. Always asks the network first,
    and falls back to the last copy only when offline. Never stores game data. */
-const VERSION = "crs-v1";
+const VERSION = "crs-v2";
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith("crs-") && k !== VERSION).map(k => caches.delete(k)))).then(() => self.clients.claim()));
